@@ -51,6 +51,7 @@ Hold it upright in the left hand and press with the thumb. The USB cable leaves 
 | **▲ ▼** | ↑ ↓ | Move between choices. Hold to keep moving |
 | **✕** | Esc | Cancel · deny · stop the running task. At most once per second |
 | **OK + ✕** for 3 s | — | Clear the Bluetooth pairing |
+| **Power button** (next to the USB port) held 2 s | — | Clear the Bluetooth pairing: release at the beep, and it clears as you let go. Not in the first 5 s after power-on. Released after 5 s, or held until it turns off at 6 s, the pairing is kept |
 | Tap the top panel (the mascot) | — | Only flips the red "listening" indicator |
 
 First-time setup (choosing the sound input, the two shortcut lines), what the screen tells you, using it without the cable, and getting Claude's notifications (Korean): [docs/사용법-cores3.md](docs/사용법-cores3.md)

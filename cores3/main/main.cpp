@@ -24,6 +24,7 @@
 #include "speech_ear.h"
 #include "nvs_flash.h"
 #include "pane_switch.h"
+#include "power_key.h"
 #include "quiet_gate.h"
 #include "sensors.h"
 #include "touch_map.h"
@@ -111,6 +112,31 @@ touchui::UpdateGate updateGate;  // 펌웨어 물음(`Update firmware?`)을 묻�
 touchui::PaneSwitch paneSwitch;  // Back·Next: 짧게 = 옆 패널, 길게 = 다른 창(D58)
 touchui::QuietGate  quiet;       // 누름을 받지 않는 뜸: 켜진 직후·연결이 바뀐 직후·꺼진 화면을 깨운 누름(D69)
 touchui::ViewTapGuard viewGuard; // 보는 곳의 톡을 받아도 되는 때인가(D71)
+touchui::PowerKeyGate powerKey;  // 전원 단추 2초 = 짝 지우기, 켠 직후의 길게 누름은 버린다(D79)
+uint8_t pekReadback = 0;         // 전원 칩에 넣은 단추 시간 설정을 다시 읽은 값(기록용, D79)
+uint8_t pekIrqEnBefore = 0;      // 전원 칩의 IRQ 허용(0x41)을 고치기 전에 읽은 값(기록용, D79)
+uint8_t pekIrqEnAfter = 0;       // 고친 뒤 다시 읽은 값(기록용: 길게 누름 비트가 켜졌는지 본다)
+bool    pmicAxp2101 = false;     // 전원 칩이 AXP2101 인가(아니면 전원 단추 짝 지우기는 쓰지 않는다)
+
+// D79 전원 단추의 뗌을 알아채려고 칩의 단추 신호(누름 · 뗌) IRQ 를 잠깐 켜거나 끈다. 남은 신호를 먼저 지우고(1 을 써서)
+// 그다음 허용을 바꾼다: 거꾸로 하면 허용과 지우기 사이에 뗀 신호를 지워 버린다(Codex · Gemini 3차 검토).
+void pwrEdges(bool on) {
+  if (!pmicAxp2101) return;
+  auto& pmic = M5.Power.Axp2101;
+  pmic.writeRegister8(touchui::PekConfig::IRQ_ST_REG, touchui::PekConfig::IRQ_EDGES);
+  const uint8_t en = pmic.readRegister8(touchui::PekConfig::IRQ_EN_REG);
+  pmic.writeRegister8(touchui::PekConfig::IRQ_EN_REG,
+                      on ? (uint8_t)(en | touchui::PekConfig::IRQ_EDGES) : (uint8_t)(en & ~touchui::PekConfig::IRQ_EDGES));
+}
+
+// 이번 틱에 온 단추 신호 비트(왔으면 지운다). 0 이면 없다.
+uint8_t pwrTakeEdges() {
+  if (!pmicAxp2101) return 0;
+  auto& pmic = M5.Power.Axp2101;
+  const uint8_t edges = pmic.readRegister8(touchui::PekConfig::IRQ_ST_REG) & touchui::PekConfig::IRQ_EDGES;
+  if (edges) pmic.writeRegister8(touchui::PekConfig::IRQ_ST_REG, edges);
+  return edges;
+}
 bool                lastQuiet = false;  // 직전 틱에 뜸이 닫혀 있었는가(기록용)
 touchui::CancelGuard cancelGuard(inputcfg::CANCEL_COOLDOWN_MS);  // 취소는 1초에 한 번 — 버튼과 흔들기를 함께 센다(D17)
 // 놀고 있던 부품들(D60~D62): 손이 가까이 있는가, 기기가 움직이는가, 흔들었는가
@@ -352,6 +378,42 @@ void tick(uint32_t now) {
   // (개발판) 로그 포트로 들어온 시험용 사건을 같은 길로 흘려 보낸다. 손가락이 아니므로 뜸과 무관하다.
   Ev injected;
   while (n < InputLogic::MAX_EVENTS && usbdev::takeInjected(injected)) evs[n++] = injected;
+  // D79 전원 단추를 2초 눌렀다(전원 칩의 길게 누름) → 소리로 알리고, 5초 안에 떼면 그 순간 짝을 지운다. 끄려고 계속
+  // 누른 손은 지우지 않는다(늦게 떼거나, 칩이 전원을 끊어 뗌이 오지 않는다). 화면의 손가락이 아니므로 뜸과 무관하다.
+  // 펌웨어 물음이 떠 있으면 아래 updateGate 가 삼킨다. 켠 직후(켜려고 길게 누른 손)는 powerKey 가 버린다.
+  {
+    const uint8_t edges = powerKey.pending() ? pwrTakeEdges() : 0;
+    if (edges) usbdev::logf("[pwr] edges=0x%02x t=%lu\n", (unsigned)edges, (unsigned long)now);  // 어느 쪽이 뗌인지 보려고
+    const bool longPress = pmicAxp2101 && M5.BtnPWR.wasHold();
+    switch (powerKey.feed(now, longPress, edges)) {
+      case touchui::PowerKeyGate::Verdict::Armed:
+        usbdev::logf("[pwr] hold t=%lu\n", (unsigned long)now);
+        pwrEdges(true);
+        sound::play(sound::Kind::Ask);  // 받았다는 알림: 이제 뗀다
+        break;
+      case touchui::PowerKeyGate::Verdict::PairReset:
+        pwrEdges(false);
+        usbdev::logf("[pwr] released -> clear t=%lu\n", (unsigned long)now);
+        if (n < InputLogic::MAX_EVENTS) evs[n++] = Ev::PairReset;
+        break;
+      case touchui::PowerKeyGate::Verdict::HeldTooLong:
+        pwrEdges(false);
+        usbdev::logf("[pwr] released late -> keep t=%lu\n", (unsigned long)now);
+        break;
+      case touchui::PowerKeyGate::Verdict::Bounce:
+        usbdev::logf("[pwr] bounce -> wait t=%lu\n", (unsigned long)now);
+        break;
+      case touchui::PowerKeyGate::Verdict::NoRelease:
+        pwrEdges(false);
+        usbdev::logf("[pwr] no release -> keep t=%lu\n", (unsigned long)now);
+        break;
+      case touchui::PowerKeyGate::Verdict::IgnoredBoot:
+        usbdev::logf("[pwr] hold ignored (boot) t=%lu\n", (unsigned long)now);
+        break;
+      case touchui::PowerKeyGate::Verdict::None:
+        break;
+    }
+  }
   // 흔들었다 → 취소(D61). 버튼의 취소와 같은 길로 흘려 보낸다(물음이 떠 있으면 "아니오"가 된다). 뜸 동안에는 받지 않는다.
   // 그리고 화면이 밝게 켜져 있을 때만(D69 와 같은 뜻 — 꺼졌거나 어두워진 화면의 기기를 흔든 것은 "지금 화면을 보고
   // 한 것"이 아니다: 가방 안에서 흔들린 기기가 Esc 를 보내지 않게. 통합 점검). 흔들면 화면은 켜진다.
@@ -536,6 +598,19 @@ extern "C" void app_main(void) {
   M5.begin(cfg);
   // USB 단자는 전원을 "받는" 쪽이어야 한다(내보내는 쪽으로 두면 컴퓨터에 5V 를 밀어 넣는다).
   M5.Power.setUsbOutput(false);
+  // D79 전원 단추: 길게 누름 알림 2초 · 강제 끄기 6초(M5Unified 는 1초 · 4초로 둔다). 길게 누름은 짝 지우기다.
+  // 길게 누름이 상태 레지스터에 적히도록 IRQ 허용 비트도 켜 둔다(다른 비트는 그대로).
+  if (M5.Power.getType() == m5::Power_Class::pmic_t::pmic_axp2101) {
+    pmicAxp2101 = true;
+    auto& pmic = M5.Power.Axp2101;
+    pmic.writeRegister8(touchui::PekConfig::REG, touchui::PekConfig::value());
+    pekReadback = pmic.readRegister8(touchui::PekConfig::REG);
+    pekIrqEnBefore = pmic.readRegister8(touchui::PekConfig::IRQ_EN_REG);
+    // 길게 누름은 켜고, 단추 신호(누름 · 뗌)는 끈 채로 시작한다(뗌을 기다릴 때만 켠다, pwrEdges)
+    const uint8_t want = (uint8_t)((pekIrqEnBefore | touchui::PekConfig::IRQ_LONG) & ~touchui::PekConfig::IRQ_EDGES);
+    if (want != pekIrqEnBefore) pmic.writeRegister8(touchui::PekConfig::IRQ_EN_REG, want);
+    pekIrqEnAfter = pmic.readRegister8(touchui::PekConfig::IRQ_EN_REG);
+  }
   g_vibe_diag.board = (uint32_t)M5.getBoard();
   g_vibe_diag.stage = DIAG_STAGE_BOARD;
 
@@ -585,6 +660,8 @@ extern "C" void app_main(void) {
                    DEV_BUILD, (int)M5.getBoard(), (int)micOk, (int)esp_reset_reason(),
                    (unsigned long)now, (unsigned long)esp_get_free_heap_size(), batteryPct,
                    (int)batteryCharging, bleOn ? ble_svc_gap_device_name() : "");
+      usbdev::logf("[pwr] pek=0x%02x want=0x%02x irqen=0x%02x->0x%02x\n", (unsigned)pekReadback,
+                   (unsigned)touchui::PekConfig::value(), (unsigned)pekIrqEnBefore, (unsigned)pekIrqEnAfter);
     }
     lastLogOpen = logOpen;
     // 다음 틱까지 쉰다. 키를 보내느라 늦었으면 쉬지 않고 바로 이어 간다.

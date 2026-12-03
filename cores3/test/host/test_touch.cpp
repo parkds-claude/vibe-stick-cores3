@@ -19,6 +19,7 @@
 #include "motion.h"
 #include "pane_switch.h"
 #include "pixmap.h"
+#include "power_key.h"
 #include "screen_power.h"
 #include "sound_seq.h"
 #include "dev_rescue.h"
@@ -2069,6 +2070,113 @@ static void test_quiet_gate() {
   }
 }
 
+// D79 전원 단추 2초 = 짝 지우기(logic/power_key.h): 칩 설정 값, 켠 직후의 길게 누름 버리기, 뗀 순간에만 지우기
+// (끄려고 계속 누른 손은 짝을 지우지 않는다).
+static void test_power_key_gate() {
+  // 칩 설정(레지스터 0x27): [1:0] 켜기 · [3:2] 끄기 · [5:4] 길게 누름(XPowersLib 의 setPowerKeyPressOnTime ·
+  // setPowerKeyPressOffTime · setIrqLevelTime 과 같은 자리). 칸마다 하나씩만 바꿔 자리를 못 박는다.
+  CHECK(PekConfig::encode(1000, 128, 4000) == 0x00);  // M5Unified 가 두는 값
+  CHECK(PekConfig::encode(1000, 512, 4000) == 0x01);  // 켜기만 512ms
+  CHECK(PekConfig::encode(1000, 128, 6000) == 0x04);  // 끄기만 6초
+  CHECK(PekConfig::encode(1500, 128, 4000) == 0x10);  // 길게 누름만 1.5초
+  CHECK(PekConfig::encode(2500, 2000, 10000) == 0x3F);
+  CHECK(PekConfig::value() == 0x24);  // 길게 누름 2초 · 끄기 6초 · 켜기 128ms
+  CHECK(PekConfig::encode(3000, 128, 4000) == 0xFF);  // 표에 없는 시간
+  CHECK(PekConfig::encode(2000, 100, 6000) == 0xFF);
+  CHECK(PekConfig::encode(2000, 128, 5000) == 0xFF);
+  // IRQ 비트(0x41 허용 · 0x49 상태, XPowersLib 의 PKEY_*_IRQ >> 8): 뗌·누름 bit0 · bit1, 길게 bit2
+  CHECK(PekConfig::IRQ_EDGES == 0x03);
+  CHECK(PekConfig::IRQ_LONG == 0x04);
+
+  using V = PowerKeyGate::Verdict;
+  const uint32_t boot = PowerKeyGate::BOOT_IGNORE_MS;
+  const uint32_t maxHeld = PowerKeyGate::RELEASE_MAX_MS;
+  const uint32_t settle = PowerKeyGate::SETTLE_MS;
+  // 받는 끝(길게 누름 2초 + maxHeld + 신호를 모으는 시간)은 칩이 끄는 때보다 넉넉히 앞서야 한다: 칩의 시계는 ±10%
+  // 틀릴 수 있다(Gemini · Codex 2차 검토). 6초의 90% 안에서 끝난다.
+  CHECK((PekConfig::IRQ_MS + maxHeld + settle) * 10 <= PekConfig::OFF_MS * 9);
+  CHECK(maxHeld >= 1000);                                // 소리를 듣고 뗄 틈은 있어야 한다
+  CHECK(settle >= 50 && settle <= 300);                  // 접점 떨림(수 ms)보다 길고, 사람이 느끼지 못할 만큼 짧다
+  CHECK(PowerKeyGate::GIVE_UP_MS > PekConfig::OFF_MS);   // 끝내 뗌이 오지 않으면 그만 기다린다(지우지 않는다)
+
+  // 10ms 틱으로 from 부터 to 직전까지 신호 없이 돌린다. 그 사이에 None 이 아닌 판정이 나오면 센다.
+  auto quiet = [](PowerKeyGate& g, uint32_t from, uint32_t to) {
+    int odd = 0;
+    for (uint32_t t = from; t < to; t += 10) odd += (g.feed(t, false, 0) != V::None);
+    return odd;
+  };
+  {  // 켜는 누름(꺼진 기기를 켜려고 길게 누른 손)은 짝을 지우지 않는다
+    PowerKeyGate g;
+    CHECK(g.feed(0, false, 0) == V::None);
+    CHECK(g.feed(1200, true, 0) == V::IgnoredBoot);
+    CHECK(g.feed(boot - 1, true, 0) == V::IgnoredBoot);
+    CHECK(!g.pending());
+    CHECK(g.feed(2000, false, 0x01) == V::None);  // 기다리지 않을 때의 신호는 아무것도 아니다
+    CHECK(quiet(g, 2010, boot + 20000) == 0);
+  }
+  for (uint8_t edge : {(uint8_t)0x01, (uint8_t)0x02}) {  // 2초에 받고, 곧 떼면(한 방향 신호) 모은 뒤 지운다. 방향은 묻지 않는다
+    PowerKeyGate g;
+    const uint32_t t0 = 60000;
+    CHECK(g.feed(t0, true, 0) == V::Armed);
+    CHECK(g.pending());
+    CHECK(quiet(g, t0 + 10, t0 + 400) == 0);
+    CHECK(g.feed(t0 + 400, false, edge) == V::None);           // 첫 신호: 모으기 시작
+    CHECK(quiet(g, t0 + 410, t0 + 400 + settle) == 0);         // 모으는 동안은 판정하지 않는다
+    CHECK(g.feed(t0 + 400 + settle, false, 0) == V::PairReset);
+    CHECK(!g.pending());
+    CHECK(quiet(g, t0 + 410 + settle, t0 + 20000) == 0);
+    CHECK(g.feed(t0 + 30000, true, 0) == V::Armed);  // 다음 누름은 다시 받는다
+  }
+  {  // 받는 끝에 떼도 지운다(판정은 첫 신호의 시각으로 한다)
+    PowerKeyGate g;
+    CHECK(g.feed(60000, true, 0) == V::Armed);
+    CHECK(g.feed(60000 + maxHeld, false, 0x01) == V::None);
+    CHECK(quiet(g, 60000 + maxHeld + 10, 60000 + maxHeld + settle) == 0);
+    CHECK(g.feed(60000 + maxHeld + settle, false, 0) == V::PairReset);
+  }
+  {  // 받는 끝을 넘겨 뗀 손은 끄려던 손이다: 지우지 않는다
+    PowerKeyGate g;
+    CHECK(g.feed(60000, true, 0) == V::Armed);
+    CHECK(g.feed(60000 + maxHeld + 1, false, 0x02) == V::None);
+    CHECK(g.feed(60000 + maxHeld + 1 + settle, false, 0) == V::HeldTooLong);
+    CHECK(!g.pending());
+  }
+  {  // 누른 채 접점이 떨렸다(두 방향 신호): 지우지 않고 계속 기다린다. 그 뒤의 진짜 뗌은 받는다 (Codex 3차 검토)
+    PowerKeyGate g;
+    CHECK(g.feed(60000, true, 0) == V::Armed);
+    CHECK(g.feed(60300, false, 0x01) == V::None);
+    CHECK(g.feed(60310, false, 0x02) == V::None);  // 다음 틱에 반대 신호
+    CHECK(quiet(g, 60320, 60300 + settle) == 0);
+    CHECK(g.feed(60300 + settle, false, 0) == V::Bounce);
+    CHECK(g.pending());
+    CHECK(g.feed(61000, false, 0x03) == V::None);  // 한 번에 두 방향 → 떨림
+    CHECK(g.feed(61000 + settle, false, 0) == V::Bounce);
+    CHECK(g.feed(62000, false, 0x02) == V::None);  // 진짜 뗌
+    CHECK(g.feed(62000 + settle, false, 0) == V::PairReset);
+  }
+  {  // 뗌이 끝내 오지 않는다(칩이 전원을 끊었거나, 선이 꽂혀 꺼지지 않은 채 계속 누른다): 지우지 않고 그만 기다린다
+    PowerKeyGate g;
+    CHECK(g.feed(60000, true, 0) == V::Armed);
+    int stops = 0;
+    for (uint32_t t = 60010; t <= 60000 + PowerKeyGate::GIVE_UP_MS + 1000; t += 10) {
+      const V v = g.feed(t, t == 61000, 0);  // 기다리는 동안 온 길게 누름은 새 누름으로 치지 않는다
+      CHECK(v == V::None || v == V::NoRelease);
+      if (v == V::NoRelease) ++stops;
+    }
+    CHECK(stops == 1);
+    CHECK(!g.pending());
+    CHECK(g.feed(80000, false, 0x01) == V::None);  // 그 뒤에 온 신호는 아무것도 아니다
+  }
+  {  // 시계가 한 바퀴 돌아도: 켠 뒤 판정은 다시 막히지 않고, 누른 시간도 바르게 잰다
+    PowerKeyGate g;
+    CHECK(g.feed(0xFFFFFF00u, false, 0) == V::None);
+    CHECK(g.feed(0xFFFFFF10u, true, 0) == V::Armed);
+    CHECK(g.feed(0xFFFFFF10u + 500, false, 0x01) == V::None);  // 시계가 0 을 지난 뒤의 뗌
+    CHECK(g.feed(0xFFFFFF10u + 500 + settle, false, 0) == V::PairReset);
+    CHECK(g.feed(100000, true, 0) == V::Armed);
+  }
+}
+
 // D71 보는 곳 톡을 받아도 되는 때(logic/view_tap_guard.h): 사람이 "지금의 표시를 보고" 친 것만 받는다.
 static void test_view_tap_guard() {
   const uint32_t seen = ViewTapGuard::SEEN_MS;
@@ -4086,6 +4194,7 @@ int main() {
   RUN(test_quiet_gate);
   RUN(test_cancel_guard);
   RUN(test_view_tap_guard);
+  RUN(test_power_key_gate);
   RUN(test_view_tap_respects_quiet);
   RUN(test_update_prompt_blocks_pane_keys);
   RUN(test_state_old_times_do_not_come_back);
